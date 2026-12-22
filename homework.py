@@ -163,9 +163,25 @@ def parse_status(homework):
     )
 
 
+def notify_error(vk, error_message, last_error):
+    """Отправляет уведомление, если ошибка изменилась."""
+    if last_error[0] != error_message:
+        send_message(vk, error_message)
+    last_error[0] = error_message
+
+
+def process_homeworks(vk, homeworks):
+    """Обрабатывает домашние работы и отправляет сообщения."""
+    if not homeworks:
+        logging.debug('В ответе API нет новых статусов')
+
+    for homework in homeworks:
+        message = parse_status(homework)
+        send_message(vk, message)
+
+
 def main():
     """Основная логика работы бота."""
-    # Проверяем переменные окружения при запуске
     if not check_tokens():
         sys.exit(1)
 
@@ -173,58 +189,37 @@ def main():
     vk_session = vk_api.VkApi(token=VK_TOKEN)
     vk = vk_session.get_api()
     timestamp = int(time.time())
-
     last_error = [None]
 
     while True:
         try:
             # Получаем ответ API
             api_response = get_api_answer(timestamp)
+
             if api_response is None:
                 error_message = 'Не удалось получить корректный ответ от API'
 
-                if last_error[0] != error_message:
-                    send_message(vk, error_message)
-
-                last_error[0] = error_message
+                notify_error(vk, error_message, last_error)
                 time.sleep(RETRY_PERIOD)
                 continue
             # Проверяем ответ API
             if not check_response(api_response):
                 error_message = 'Получен некорректный ответ от API'
-
-                if last_error[0] != error_message:
-                    send_message(vk, error_message)
-
-                last_error[0] = error_message
+                notify_error(vk, error_message, last_error)
                 time.sleep(RETRY_PERIOD)
                 continue
 
             last_error[0] = None
-
             timestamp = api_response['current_date']
 
-            if not api_response['homeworks']:
-                logging.debug('В ответе API нет новых статусов')
-
-            # Обрабатываем каждую домашнюю работу и отправляем сообщение в VK
-            for homework in api_response['homeworks']:
-                message = parse_status(homework)
-                send_message(vk, message)
+            process_homeworks(vk, api_response['homeworks'])
 
             time.sleep(RETRY_PERIOD)
 
         except Exception as error:
-            error_message = (
-                f'Сбой в работе программы: {error}'
-            )
+            error_message = (f'Сбой в работе программы: {error}')
             logging.error(error_message)
-
-            if last_error[0] != error_message:
-                send_message(vk, error_message)
-
-            last_error[0] = error_message
-
+            notify_error(vk, error_message, last_error)
             time.sleep(RETRY_PERIOD)
 
 
