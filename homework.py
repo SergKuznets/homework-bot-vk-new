@@ -1,17 +1,26 @@
-import requests
-import vk_api
+from http import HTTPStatus
+import logging
 import os
 import random
 import sys
 import time
-import logging
 
+import requests
+import vk_api
 from dotenv import load_dotenv
 
 logging.basicConfig(
     level=logging.DEBUG,
-    format='%(asctime)s, %(levelname)s, %(message)s, %(name)s',
-    handlers=[logging.StreamHandler(sys.stdout)]
+    format=(
+        '%(asctime)s, %(levelname)s, %(message)s, '
+        '%(name)s, %(funcName)s, %(lineno)d'
+    ),
+    handlers=[logging.StreamHandler(sys.stdout),
+              logging.FileHandler(
+                  __file__ + '.log',
+                  encoding='utf-8'
+    )
+    ]
 )
 
 load_dotenv()
@@ -42,12 +51,11 @@ def check_tokens():
     }
     for var_name, value in variables.items():
         if not value:
-            logging.critical(
+            error_message = (
                 f'Отсутствует обязательная переменная окружения: {var_name}'
             )
-            return False
-
-    return True
+            logging.critical(error_message)
+            raise RuntimeError(error_message)
 
 
 def send_message(vk, message):
@@ -58,30 +66,53 @@ def send_message(vk, message):
             message=message,
             random_id=random.randint(0, 100000)
         )
-        logging.debug(f'Бот отправил сообщение: "{message}"')
-        return True
-
     except Exception as e:
         logging.error(f'Сбой при отправке сообщения в VK: {e}')
         return False
 
+    logging.debug(f'Бот отправил сообщение: "{message}"')
+    return True
+
+
+class WrongStatusCodeError(Exception):
+    """Ошибка при получении некорректного HTTP-кода."""
+
+    pass
+
 
 def get_api_answer(timestamp):
     """Получение ответа от API."""
-    try:
-        response = requests.get(
-            ENDPOINT,
-            headers=HEADERS,
-            params={'from_date': timestamp},
-            timeout=10
-        )
-    except requests.RequestException as error:
-        logging.error(f'Ошибка при запросе к API: {error}')
-        return None
+    requests_api = {
+        'url': ENDPOINT,
+        'headers': HEADERS,
+        'params': {
+            'from_date': timestamp,
+        },
+        'timeout': 10,
+    }
 
-    if response.status_code != 200:
-        raise requests.HTTPError(
-            f'API вернул код {response.status_code}'
+    logging.info(
+        f'Начали запрос к API: '
+        f'{requests_api['url']}, '
+        f'{requests_api['headers']}, '
+        f'{requests_api['params']}, '
+    )
+
+    try:
+        response = requests.get(**requests_api)
+    except requests.RequestException as error:
+        raise ConnectionError(
+            'Не удалось выполнить запрос к API: '
+            'url={url}, headers={headers}, params={params}'.format(
+                **requests_api
+            )
+        )from error
+
+    if response.status_code != HTTPStatus.OK:
+        raise WrongStatusCodeError(
+            f'Код ответа: {response.status_code}, '
+            f'причина: {response.reason}, '
+            f'текст ответа: {response.text}'
         )
 
     return response.json()
@@ -90,50 +121,15 @@ def get_api_answer(timestamp):
 def check_response(response):
     """Проверка ответа API."""
     if not isinstance(response, dict):
-        logging.error('Ответ API должен быть словарём')
         raise TypeError('Ответ API должен быть словарём')
 
     if 'homeworks' not in response:
-        logging.error('В ответе API отсутствует ключ homeworks')
         raise KeyError('В ответе API отсутствует ключ homeworks')
 
     if not isinstance(response['homeworks'], list):
-        logging.error('Поле homeworks должно содержать список')
         raise TypeError('Поле homeworks должно содержать список')
 
-    for homework in response['homeworks']:
-        if not isinstance(homework, dict):
-            logging.error(
-                'Данные домашней работы имеют неверный формат'
-            )
-            return False
-
-        required_fields = [
-            'date_updated',
-            'homework_name',
-            'id', 'lesson_name',
-            'reviewer_comment',
-            'status']
-        for field in required_fields:
-            if field not in homework:
-                logging.error(
-                    f'Отсутствует обязательное поле в домашней работе: {field}'
-                )
-                return False
-
-        valid_statuses = [
-            'approved',
-            'reviewing',
-            'rejected'
-        ]
-        if homework['status'] not in valid_statuses:
-            logging.error(
-                f'Неожиданный статус домашней работы: {homework["status"]}'
-            )
-            return False
-
-    # Все проверки пройдены:
-    return True
+    return response['homeworks']
 
 
 def parse_status(homework):
@@ -152,7 +148,7 @@ def parse_status(homework):
 
     if status not in HOMEWORK_VERDICTS:
         raise ValueError(
-            f'Получен неизвестный статус домашней работы: {status}'
+            f'Получен неожиданный статус домашней работы: {status}'
         )
 
     verdict = HOMEWORK_VERDICTS[status]
@@ -163,63 +159,51 @@ def parse_status(homework):
     )
 
 
-def notify_error(vk, error_message, last_error):
-    """Отправляет уведомление, если ошибка изменилась."""
-    if last_error[0] != error_message:
-        send_message(vk, error_message)
-    last_error[0] = error_message
-
-
-def process_homeworks(vk, homeworks):
-    """Обрабатывает домашние работы и отправляет сообщения."""
-    if not homeworks:
-        logging.debug('В ответе API нет новых статусов')
-
-    for homework in homeworks:
-        message = parse_status(homework)
-        send_message(vk, message)
-
-
 def main():
     """Основная логика работы бота."""
-    if not check_tokens():
-        sys.exit(1)
+    check_tokens()
 
     # Создаем сессию для бота
     vk_session = vk_api.VkApi(token=VK_TOKEN)
     vk = vk_session.get_api()
     timestamp = int(time.time())
-    last_error = [None]
+    last_message = ''
 
     while True:
         try:
             # Получаем ответ API
             api_response = get_api_answer(timestamp)
 
-            if api_response is None:
-                error_message = 'Не удалось получить корректный ответ от API'
+            # Проверяем ответ и получаем список домашних работ
+            homeworks = check_response(api_response)
 
-                notify_error(vk, error_message, last_error)
-                time.sleep(RETRY_PERIOD)
-                continue
-            # Проверяем ответ API
-            if not check_response(api_response):
-                error_message = 'Получен некорректный ответ от API'
-                notify_error(vk, error_message, last_error)
-                time.sleep(RETRY_PERIOD)
+            # Проверяем, есть ли новые домашние работы
+            if not homeworks:
+                logging.debug('В ответе API нет новых статусов')
                 continue
 
-            last_error[0] = None
-            timestamp = api_response['current_date']
+            # Получаем первую домашнюю работу
+            homework = homeworks[0]
 
-            process_homeworks(vk, api_response['homeworks'])
+            # Получаем текст вердикта
+            current_message = parse_status(homework)
 
-            time.sleep(RETRY_PERIOD)
+            # Проверяем, изменился ли статус
+            if current_message != last_message:
+                if send_message(vk, current_message):
+                    last_message = current_message
+
+            # Обновляем временную отметку
+            timestamp = api_response.get('current_date', timestamp)
 
         except Exception as error:
-            error_message = (f'Сбой в работе программы: {error}')
-            logging.error(error_message)
-            notify_error(vk, error_message, last_error)
+            current_message = f'Сбой в работе программы: {error}'
+            logging.error(current_message)
+
+            if current_message != last_message:
+                if send_message(vk, current_message):
+                    last_message = current_message
+        finally:
             time.sleep(RETRY_PERIOD)
 
 
