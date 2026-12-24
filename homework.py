@@ -9,6 +9,8 @@ import requests
 import vk_api
 from dotenv import load_dotenv
 
+from exception import WrongStatusCodeError
+
 logging.basicConfig(
     level=logging.DEBUG,
     format=(
@@ -74,12 +76,6 @@ def send_message(vk, message):
     return True
 
 
-class WrongStatusCodeError(Exception):
-    """Ошибка при получении некорректного HTTP-кода."""
-
-    pass
-
-
 def get_api_answer(timestamp):
     """Получение ответа от API."""
     requests_api = {
@@ -92,10 +88,9 @@ def get_api_answer(timestamp):
     }
 
     logging.info(
-        f'Начали запрос к API: '
-        f'{requests_api['url']}, '
-        f'{requests_api['headers']}, '
-        f'{requests_api['params']}, '
+        'Начали запрос к API: {url}, {headers}, {params}'.format(
+            **requests_api
+        )
     )
 
     try:
@@ -126,10 +121,12 @@ def check_response(response):
     if 'homeworks' not in response:
         raise KeyError('В ответе API отсутствует ключ homeworks')
 
-    if not isinstance(response['homeworks'], list):
+    homeworks = response['homeworks']
+
+    if not isinstance(homeworks, list):
         raise TypeError('Поле homeworks должно содержать список')
 
-    return response['homeworks']
+    return homeworks
 
 
 def parse_status(homework):
@@ -189,20 +186,21 @@ def main():
             current_message = parse_status(homework)
 
             # Проверяем, изменился ли статус
-            if current_message != last_message:
-                if send_message(vk, current_message):
-                    last_message = current_message
-
-            # Обновляем временную отметку
-            timestamp = api_response.get('current_date', timestamp)
+            if current_message != last_message and send_message(
+                vk, current_message
+            ):
+                last_message = current_message
+                # Обновляем временную отметку
+                timestamp = api_response.get('current_date', timestamp)
 
         except Exception as error:
             current_message = f'Сбой в работе программы: {error}'
-            logging.error(current_message)
+            logging.exception(current_message)
 
-            if current_message != last_message:
-                if send_message(vk, current_message):
-                    last_message = current_message
+            if current_message != last_message and send_message(
+                vk, current_message
+            ):
+                last_message = current_message
         finally:
             time.sleep(RETRY_PERIOD)
 
